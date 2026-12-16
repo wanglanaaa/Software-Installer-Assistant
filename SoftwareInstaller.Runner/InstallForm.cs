@@ -123,11 +123,19 @@ public sealed class InstallForm : Form
             int online = package.Manifest.Software.Count(s => s.RequiresNetwork);
             if (online > 0) heading.Text += $" · {online} 款需要联网";
             int loadedRows = 0;
+            var iconIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var item in package.Plan.Items)
             {
-                using var icon = SoftwareIcons.FromPng(item.IconPng);
-                softwareIcons.Images.Add(icon);
-                var row = new ListViewItem(item.Name) { Tag = item.Id, ToolTipText = item.Name, ImageIndex = softwareIcons.Images.Count - 1 };
+                // Share identical embedded/default icons for this form; no disk cache or source-file reads.
+                string iconKey = item.IconPng is { Length: > 0 and <= 65536 } ? Convert.ToBase64String(item.IconPng) : "";
+                if (!iconIndexes.TryGetValue(iconKey, out int iconIndex))
+                {
+                    using var icon = SoftwareIcons.FromPng(item.IconPng);
+                    iconIndex = softwareIcons.Images.Count;
+                    softwareIcons.Images.Add(icon);
+                    iconIndexes.Add(iconKey, iconIndex);
+                }
+                var row = new ListViewItem(item.Name) { Tag = item.Id, ToolTipText = item.Name, ImageIndex = iconIndex };
                 row.SubItems.Add(item.Version); row.SubItems.Add("待安装");
                 row.SubItems.Add(string.Join("；", new[] { item.StartInteractively ? "将打开安装界面" : "", item.RequiresNetwork ? "需要联网" : "" }.Where(s => s.Length > 0))); row.SubItems.Add(item.Category);
                 row.SubItems.Add("跟随安装器默认");
@@ -204,12 +212,14 @@ public sealed class InstallForm : Form
         try
         {
             list.Items.Clear();
+            var visible = new List<ListViewItem>();
             foreach (var pair in rows)
             {
                 if (category != null && !pair.Value.SubItems[4].Text.Equals(category, StringComparison.OrdinalIgnoreCase)) continue;
                 pair.Value.Checked = selectedIds.Contains(pair.Key);
-                list.Items.Add(pair.Value);
+                visible.Add(pair.Value);
             }
+            list.Items.AddRange(visible.ToArray());
         }
         finally { list.EndUpdate(); updatingSelection = false; }
         UpdateCategorySelection();
@@ -274,7 +284,14 @@ public sealed class InstallForm : Form
                 row.SubItems[3].Text = p.Message;
             });
             results = await Task.Run(() => InstallationEngine.RunAsync(plan, work, logDirectory, reporter, cancellation.Token, control: installationControl,
-                prepareInstaller: (item, token) => package.ExtractAsync([item], work, extraction, token), cancelCurrent: true, useInstallerDefaults: true));
+                prepareInstaller: (item, token) => package.ExtractAsync([item], work, extraction, token), cancelCurrent: true, useInstallerDefaults: true,
+                releaseInstaller: item =>
+                {
+                    // The engine calls this after the current process session has been disposed.
+                    string directory = PackagePaths.Resolve(work, item.Id);
+                    if (Directory.Exists(directory)) Directory.Delete(directory, true);
+                    return Task.CompletedTask;
+                }));
             uncertain = results.Any(r => r.State == InstallState.Uncertain || r.ExitCode == 1641);
             var finished = results.Select(r => r.Id).ToHashSet();
             foreach (ListViewItem row in rows.Values)

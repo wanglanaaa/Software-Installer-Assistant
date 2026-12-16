@@ -91,13 +91,15 @@ public static class InstallationEngine
     public static Task<List<InstallResult>> RunAsync(IEnumerable<BundleSoftware> software, string workDirectory, string logDirectory,
         IProgress<InstallUpdate>? progress = null, CancellationToken token = default,
         Func<BundleSoftware, string>? resolveInstaller = null, bool requestElevation = false, InstallationControl? control = null,
-        Func<BundleSoftware, CancellationToken, Task>? prepareInstaller = null, bool cancelCurrent = false, bool useInstallerDefaults = false)
-        => RunAsync(InstallationPlan.Create(software), workDirectory, logDirectory, progress, token, resolveInstaller, requestElevation, control, prepareInstaller, cancelCurrent, useInstallerDefaults);
+        Func<BundleSoftware, CancellationToken, Task>? prepareInstaller = null, bool cancelCurrent = false, bool useInstallerDefaults = false,
+        Func<BundleSoftware, Task>? releaseInstaller = null)
+        => RunAsync(InstallationPlan.Create(software), workDirectory, logDirectory, progress, token, resolveInstaller, requestElevation, control, prepareInstaller, cancelCurrent, useInstallerDefaults, releaseInstaller);
 
     public static async Task<List<InstallResult>> RunAsync(InstallationPlan plan, string workDirectory, string logDirectory,
         IProgress<InstallUpdate>? progress = null, CancellationToken token = default,
         Func<BundleSoftware, string>? resolveInstaller = null, bool requestElevation = false, InstallationControl? control = null,
-        Func<BundleSoftware, CancellationToken, Task>? prepareInstaller = null, bool cancelCurrent = false, bool useInstallerDefaults = false)
+        Func<BundleSoftware, CancellationToken, Task>? prepareInstaller = null, bool cancelCurrent = false, bool useInstallerDefaults = false,
+        Func<BundleSoftware, Task>? releaseInstaller = null)
     {
         var items = plan.Items; Directory.CreateDirectory(logDirectory); var results = new List<InstallResult>();
         var resultsById = new Dictionary<string, InstallResult>(StringComparer.Ordinal);
@@ -112,6 +114,14 @@ public static class InstallationEngine
             else result = await InstallOneAsync(item, results.Count, items.Count);
             results.Add(result);
             resultsById.Add(result.Id, result);
+            // InstallOneAsync has disposed its process session. Never release an uncertain installer
+            // or one that initiated a reboot; its service/children may still need the extracted files.
+            if (releaseInstaller != null && result.State != InstallState.Uncertain && result.ExitCode != 1641)
+            {
+                try { await releaseInstaller(item); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { await LogAsync($"{item.Name} 的资源暂未释放，留待队列收尾重试：{ex.Message}"); }
+            }
             await LogAsync($"{result.Name}: {result.State} {result.Message}");
             await RunnerRuntime.WriteTextAsync(Path.Combine(logDirectory, "results.json"), RunnerRuntime.Json(results));
             progress?.Report(new(item.Id, result.Message, results.Count, items.Count, result));
@@ -194,9 +204,11 @@ public static class InstallationEngine
                     if ((cancelCurrent && token.IsCancellationRequested) || control?.Token.IsCancellationRequested == true)
                     {
                         if (cancelCurrent) await session.TerminateAsync();
-                        return cancelCurrent
+                        return cancelCurrent && !item.IsMsi
                             ? new(item.Id, item.Name, InstallState.Cancelled, "已取消，受管理的安装进程已退出，后续任务已停止。")
-                            : new(item.Id, item.Name, InstallState.Uncertain, "已停止等待，安装结果待人工检查，资源暂时保留。");
+                            : new(item.Id, item.Name, InstallState.Uncertain, item.IsMsi
+                                ? "已取消等待，Windows Installer 服务可能仍在回滚，队列已停止，资源暂时保留。"
+                                : "已停止等待，安装结果待人工检查，资源暂时保留。");
                     }
                     if (session.TrackingWarning != null)
                         return new(item.Id, item.Name, InstallState.Uncertain, session.TrackingWarning + "；主进程已退出，子进程状态待确认，资源暂时保留。", process.ExitCode);

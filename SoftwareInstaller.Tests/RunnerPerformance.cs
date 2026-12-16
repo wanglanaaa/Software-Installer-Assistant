@@ -72,9 +72,13 @@ internal static partial class Program
         }
 
         // A UI-only archive exercises batched loading without a native launcher or executable resources.
+        using var icon = SystemIcons.Application.ToBitmap();
+        using var png = new MemoryStream(); icon.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+        byte[] repeatedIcon = png.ToArray();
         var resource = new BundleFile { Path = "setup.exe", Sha256 = new string('0', 64), Size = 0 };
         var software = Enumerable.Range(1, 120).Select(i => new BundleSoftware { Id = Guid.NewGuid().ToString("N"),
-            Name = $"演示软件 {i:000}", Category = i % 2 == 1 ? "演示分类" : "其他分类", Installer = resource.Path, Files = [resource] }).ToList();
+            Name = $"演示软件 {i:000}", Category = i % 2 == 1 ? "演示分类" : "其他分类", Installer = resource.Path, Files = [resource],
+            IconPng = i % 2 == 1 ? repeatedIcon : null }).ToList();
         var manifest = new BundleManifest { Name = "合集界面预览", Software = software,
             Schemes = new() { ["当前方案"] = software.Select(s => s.Id).ToList(), ["部分方案"] = software.Take(3).Select(s => s.Id).ToList() } };
         using var payload = new MemoryStream();
@@ -103,6 +107,9 @@ internal static partial class Program
         void ToggleCategory() => typeof(CheckBox).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(selectCategory, [EventArgs.Empty]);
         Assert(Field<Button>("install").Enabled && list.Items.Count == 120 && list.CheckedItems.Count == 120,
             "the runner loads and selects a large software list through the batched UI path");
+        Assert(Field<ImageList>("softwareIcons").Images.Count == 2 && list.Items[0].ImageIndex == list.Items[2].ImageIndex
+            && list.Items[1].ImageIndex == list.Items[3].ImageIndex && list.Items[0].ImageIndex != list.Items[1].ImageIndex,
+            "120 rows share two image slots while preserving embedded and fallback icons");
         var selectedRow = list.Items[60]; selectedRow.Selected = true; list.EnsureVisible(60); Application.DoEvents();
         int top = list.TopItem!.Index;
         ToggleCategory(); Application.DoEvents();
