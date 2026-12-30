@@ -43,6 +43,28 @@ internal static partial class Program
         }
 
         var path = await WritePackageAsync("unchecked-digests");
+        using var opening = new CancellationTokenSource();
+        opening.Cancel();
+        try
+        {
+            using var unexpected = await BundleReader.OpenAsync(path, opening.Token);
+            throw new Exception("Cancelled open succeeded.");
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == opening.Token)
+        {
+            using var exclusive = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            Assert(exclusive.Length > 0, "cancelled open leaves no file handle");
+        }
+        using (var startup = new CancellationTokenSource())
+        using (var loaded = await BundleReader.OpenAsync(path, startup.Token))
+        {
+            startup.Cancel();
+            string folder = Path.Combine(root, "separate-tokens");
+            await loaded.ExtractAsync([loaded.Manifest.Software.Single()], folder);
+            string target = Path.Combine(folder, item.Id, resource.Path);
+            Assert(File.ReadAllBytes(target).SequenceEqual(data), "finished startup cancellation cannot cancel later extraction");
+            await Reject(() => loaded.ExtractAsync(loaded.Manifest.Software, folder), "repeat extraction never overwrites an existing file");
+        }
         using (var package = await BundleReader.OpenAsync(path))
         {
             Assert(package.Manifest.Software.Single().Id == item.Id, "package opens without checking the stored payload digest");

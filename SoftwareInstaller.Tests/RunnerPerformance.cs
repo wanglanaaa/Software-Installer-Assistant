@@ -110,6 +110,9 @@ internal static partial class Program
         Assert(Field<ImageList>("softwareIcons").Images.Count == 2 && list.Items[0].ImageIndex == list.Items[2].ImageIndex
             && list.Items[1].ImageIndex == list.Items[3].ImageIndex && list.Items[0].ImageIndex != list.Items[1].ImageIndex,
             "120 rows share two image slots while preserving embedded and fallback icons");
+        var items = Field<BundleReader>("package").Plan.Items;
+        Assert(items[0].IconPng != null && ReferenceEquals(items[0].IconPng, items[2].IconPng),
+            "identical embedded PNGs also share the in-memory bytes after list loading");
         var selectedRow = list.Items[60]; selectedRow.Selected = true; list.EnsureVisible(60); Application.DoEvents();
         int top = list.TopItem!.Index;
         ToggleCategory(); Application.DoEvents();
@@ -130,6 +133,25 @@ internal static partial class Program
         Assert(list.CheckedItems.Count == 119 && selectCategory.CheckState == CheckState.Indeterminate,
             "individual checkbox changes still update the category's mixed selection state");
         list.Items[0].Checked = true; list.EnsureVisible(0);
+        using var process = Process.GetCurrentProcess();
+        for (int i = 0; i <= 30; i++)
+        {
+            if (i > 0)
+            {
+                categories.SelectedIndex = 1;
+                schemes.SelectedItem = "部分方案";
+                categories.SelectedIndex = 0;
+                schemes.SelectedItem = "当前方案";
+                Application.DoEvents();
+            }
+            if (i % 10 == 0)
+            {
+                process.Refresh();
+                Console.WriteLine($"Selection cycles {i}: WS={process.WorkingSet64}, private={process.PrivateMemorySize64}, handles={process.HandleCount}, threads={process.Threads.Count}");
+            }
+        }
+        Assert(list.Items.Count == 120 && list.CheckedItems.Count == 120 && Field<ImageList>("softwareIcons").Images.Count == 2,
+            "repeated category and scheme changes keep selections and the shared image slots");
         foreach (var (name, size) in new[] { ("default", new Size(920, 650)), ("minimum", new Size(760, 500)) })
         {
             form.Size = size; Application.DoEvents();
@@ -144,5 +166,31 @@ internal static partial class Program
             "closing the runner cancels installation and keeps the form alive until managed processes finish");
         typeof(InstallForm).GetField("running", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(form, false);
         form.Close();
+        TestSlowOpenClose();
+    }
+
+    private static void TestSlowOpenClose()
+    {
+        // Delay delivery of a real open reader beyond the close grace period, without slowing the disk.
+        var path = Path.Combine(root, "delayed.bundle");
+        File.Copy(Path.Combine(root, "ui-preview.bundle"), path);
+        using var reader = Task.Run(() => BundleReader.OpenAsync(path)).GetAwaiter().GetResult();
+        using var form = new InstallForm(path) { ShowInTaskbar = false, Opacity = 0 };
+        form.Show();
+        var delayed = new TaskCompletionSource<BundleReader>(TaskCreationOptions.RunContinuationsAsynchronously);
+        typeof(InstallForm).GetField("opening", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(form, delayed.Task);
+        var watch = Stopwatch.StartNew();
+        form.Close();
+        Assert(!form.IsDisposed, "close returns to the message loop while the reader is pending");
+        while (!form.IsDisposed && watch.ElapsedMilliseconds < 3000) { Application.DoEvents(); Thread.Sleep(5); }
+        Assert(form.IsDisposed && !delayed.Task.IsCompleted, "a stalled startup read cannot indefinitely block window closure");
+        Console.WriteLine($"Delayed open close: {watch.ElapsedMilliseconds} ms");
+        delayed.SetResult(reader);
+        bool released = SpinWait.SpinUntil(() =>
+        {
+            try { using var exclusive = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None); return true; }
+            catch (IOException) { return false; }
+        }, 2000);
+        Assert(released, "a late reader releases its file even after the form has closed");
     }
 }

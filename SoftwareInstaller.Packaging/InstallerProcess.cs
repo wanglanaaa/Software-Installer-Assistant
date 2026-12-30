@@ -89,18 +89,32 @@ internal sealed class InstallerProcess : IDisposable
 
     public async Task WaitAsync(CancellationToken token, Func<string, Task>? report = null)
     {
-        // Avoid WaitForExitAsync, which requires modern .NET. Polling does no process enumeration.
         if (!Process.HasExited && report != null)
             await report($"正在等待程序主进程退出：PID={Process.Id}；操作完成后请退出该程序（包括托盘）。");
-        while (!Process.HasExited)
+        // Only compatibility/breakaway tracking needs snapshots while the launcher is alive.
+        if (tree == null && !Process.HasExited)
+        {
+            var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnExit(object? sender, EventArgs args) => exited.TrySetResult(true);
+            Process.Exited += OnExit;
+            try
+            {
+                Process.EnableRaisingEvents = true;
+                using var stop = token.Register(() => exited.TrySetCanceled());
+                if (!Process.HasExited) await exited.Task.ConfigureAwait(false);
+            }
+            finally { Process.Exited -= OnExit; }
+        }
+        while (tree != null && !Process.HasExited)
         {
             token.ThrowIfCancellationRequested();
-            tree?.Capture();
-            await Task.Delay(tree == null ? 100 : 250, token).ConfigureAwait(false);
+            tree.Capture();
+            await Task.Delay(250, token).ConfigureAwait(false);
         }
         if (report != null) await report($"程序主进程已退出：PID={Process.Id}；返回码={Process.ExitCode}。");
         if (job == null && tree == null) return;
         string? lastWaiting = null;
+        StringBuilder? path = null;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -117,7 +131,9 @@ internal sealed class InstallerProcess : IDisposable
                     if (Marshal.GetLastWin32Error() != 87) waiting.Add($"PID={pid}（无法读取进程路径）");
                     continue;
                 }
-                var path = new StringBuilder(32768); int length = path.Capacity;
+                path ??= new StringBuilder(32768);
+                path.Clear();
+                int length = path.Capacity;
                 if (!QueryFullProcessImageName(handle, 0, path, ref length))
                 { waiting.Add($"PID={pid}（无法读取进程路径）"); continue; }
                 string file = path.ToString();

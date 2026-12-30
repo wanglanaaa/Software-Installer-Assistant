@@ -28,6 +28,8 @@ public sealed class InstallForm : Form
     private readonly string[]? startupSelection;
     private readonly string packagePath;
     private readonly CancellationTokenSource loading = new();
+    private Task<BundleReader>? opening;
+    private bool waitingForOpen;
     private readonly List<string> retained = new();
     private List<InstallResult> results = new();
     private bool running, uncertain, closeAfterRun;
@@ -91,16 +93,50 @@ public sealed class InstallForm : Form
             SetSelection(ids);
             await BeginInstallAsync();
         };
-        logs.Click += (_, _) => { if (logDirectory != null) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{logDirectory}\"") { UseShellExecute = true }); };
-        Shown += async (_, _) => await LoadPackageAsync();
-        FormClosing += (_, e) =>
+        logs.Click += (_, _) => { if (logDirectory != null && !closeAfterRun) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{logDirectory}\"") { UseShellExecute = true })?.Dispose(); };
+        Shown += async (_, _) => { if (!closeAfterRun) await LoadPackageAsync(); };
+        FormClosing += async (_, e) =>
         {
-            if (!running) return;
-            e.Cancel = true;
+            if (waitingForOpen) { e.Cancel = true; return; }
+            bool firstClose = !closeAfterRun;
             closeAfterRun = true;
-            CancelInstallation();
+            loading.Cancel();
+            if (running)
+            {
+                e.Cancel = true;
+                CancelInstallation();
+            }
+            else if (firstClose && opening is { IsCompleted: false } pending)
+            {
+                // Only the read-only startup task may outlive this grace period. An installer
+                // always follows the engine's managed cancellation and cleanup path above.
+                e.Cancel = waitingForOpen = true;
+                await Task.WhenAny(pending, Task.Delay(1500));
+                waitingForOpen = false;
+                if (!IsDisposed) BeginInvoke(new Action(Close));
+            }
         };
-        FormClosed += (_, _) => { loading.Cancel(); package?.Dispose(); cancellation?.Dispose(); installationControl?.Dispose(); };
+        Disposed += ReleaseResources;
+    }
+
+    private void ReleaseResources(object? sender, EventArgs args)
+    {
+        Disposed -= ReleaseResources;
+        loading.Cancel();
+        if (opening is { } pending)
+        {
+            // A late reader must be released even if the UI message loop has stopped.
+            _ = pending.ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion) t.Result.Dispose();
+                else _ = t.Exception;
+                loading.Dispose();
+            }, TaskScheduler.Default);
+        }
+        else loading.Dispose();
+        package?.Dispose();
+        cancellation?.Dispose();
+        installationControl?.Dispose();
     }
 
     private void CancelInstallation()
@@ -115,36 +151,20 @@ public sealed class InstallForm : Form
         progress.Style = ProgressBarStyle.Marquee;
         try
         {
-            var loaded = await Task.Run(() => BundleReader.OpenAsync(packagePath, loading.Token));
-            if (IsDisposed) { loaded.Dispose(); return; }
+            var token = loading.Token;
+            opening = Task.Run(() => BundleReader.OpenAsync(packagePath, token), token);
+            var loaded = await opening;
+            if (IsDisposed || closeAfterRun) return;
             package = loaded;
+            opening = null;
             var startupPlan = startupSelection == null ? null : package.Plan.Select(startupSelection);
             heading.Text = $"{package.Manifest.Name}\n包含 {package.Manifest.Software.Count} 款软件 · 制作时间 {package.Manifest.CreatedAt:yyyy-MM-dd HH:mm}";
             int online = package.Manifest.Software.Count(s => s.RequiresNetwork);
             if (online > 0) heading.Text += $" · {online} 款需要联网";
-            int loadedRows = 0;
-            var iconIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var item in package.Plan.Items)
-            {
-                // Share identical embedded/default icons for this form; no disk cache or source-file reads.
-                string iconKey = item.IconPng is { Length: > 0 and <= 65536 } ? Convert.ToBase64String(item.IconPng) : "";
-                if (!iconIndexes.TryGetValue(iconKey, out int iconIndex))
-                {
-                    using var icon = SoftwareIcons.FromPng(item.IconPng);
-                    iconIndex = softwareIcons.Images.Count;
-                    softwareIcons.Images.Add(icon);
-                    iconIndexes.Add(iconKey, iconIndex);
-                }
-                var row = new ListViewItem(item.Name) { Tag = item.Id, ToolTipText = item.Name, ImageIndex = iconIndex };
-                row.SubItems.Add(item.Version); row.SubItems.Add("待安装");
-                row.SubItems.Add(string.Join("；", new[] { item.StartInteractively ? "将打开安装界面" : "", item.RequiresNetwork ? "需要联网" : "" }.Where(s => s.Length > 0))); row.SubItems.Add(item.Category);
-                row.SubItems.Add("跟随安装器默认");
-                rows.Add(item.Id, row);
-                if (++loadedRows % 24 == 0)
-                {
-                    await Task.Delay(1, loading.Token);
-                }
-            }
+            selectedIds.UnionWith(startupPlan != null ? startupPlan.Items.Select(s => s.Id) : package.Manifest.Schemes[package.Manifest.DefaultScheme]);
+            list.Enabled = false;
+            await LoadRowsAsync(package.Plan.Items, token);
+            token.ThrowIfCancellationRequested();
             initializing = true;
             try
             {
@@ -154,10 +174,10 @@ public sealed class InstallForm : Form
                 categories.SelectedIndex = 0;
                 schemes.Items.AddRange(package.Manifest.Schemes.Keys.Cast<object>().ToArray());
                 schemes.SelectedItem = package.Manifest.DefaultScheme;
-                selectedIds.UnionWith(startupPlan != null ? startupPlan.Items.Select(s => s.Id) : package.Manifest.Schemes[package.Manifest.DefaultScheme]);
             }
             finally { initializing = false; }
-            RenderList();
+            list.Enabled = true;
+            UpdateCategorySelection();
             status.Text = "请选择方案并点击一键安装。安装位置跟随安装器默认；需要操作的程序在完成并关闭后自动继续。";
             install.Enabled = true;
             if (startupPlan != null)
@@ -169,6 +189,58 @@ public sealed class InstallForm : Form
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (!IsDisposed) { status.Text = "无法打开安装包：" + ex.Message; install.Enabled = false; } }
         finally { if (!IsDisposed) progress.Style = ProgressBarStyle.Blocks; }
+    }
+
+    private sealed class IconComparer : IEqualityComparer<byte[]>
+    {
+        public bool Equals(byte[]? x, byte[]? y) => ReferenceEquals(x, y) || x != null && y != null && x.SequenceEqual(y);
+        public int GetHashCode(byte[] data)
+        {
+            int hash = data.Length;
+            foreach (byte b in data) hash = unchecked(hash * 31 + b);
+            return hash;
+        }
+    }
+
+    private async Task LoadRowsAsync(IReadOnlyList<BundleSoftware> items, CancellationToken token)
+    {
+        var icons = new Dictionary<byte[], (int Index, byte[] Data)>(new IconComparer());
+        int batchLimit = 24;
+        var batch = new List<ListViewItem>(batchLimit);
+        var clock = Stopwatch.StartNew();
+        foreach (var item in items)
+        {
+            token.ThrowIfCancellationRequested();
+            var key = item.IconPng is { Length: > 0 and <= 65536 } ? item.IconPng : Array.Empty<byte>();
+            if (!icons.TryGetValue(key, out var slot))
+            {
+                using var icon = SoftwareIcons.FromPng(key);
+                slot = (softwareIcons.Images.Count, key);
+                softwareIcons.Images.Add(icon);
+                icons.Add(key, slot);
+            }
+            else if (key.Length > 0) item.IconPng = slot.Data;
+            var row = new ListViewItem(item.Name) { Tag = item.Id, ToolTipText = item.Name, ImageIndex = slot.Index, Checked = selectedIds.Contains(item.Id) };
+            row.SubItems.Add(item.Version); row.SubItems.Add("待安装");
+            row.SubItems.Add(string.Join("；", new[] { item.StartInteractively ? "将打开安装界面" : "", item.RequiresNetwork ? "需要联网" : "" }.Where(s => s.Length > 0))); row.SubItems.Add(item.Category);
+            row.SubItems.Add("跟随安装器默认");
+            rows.Add(item.Id, row);
+            batch.Add(row);
+            bool last = rows.Count == items.Count;
+            if (!last && batch.Count < batchLimit && clock.ElapsedMilliseconds < 12) continue;
+            updatingSelection = true;
+            list.BeginUpdate();
+            try { list.Items.AddRange(batch.ToArray()); }
+            finally { list.EndUpdate(); updatingSelection = false; }
+            batch.Clear();
+            batchLimit = 192; // Show the first screen early, then amortize native list updates.
+            // Yield for input and painting on slow machines without paying a timer tick per fast batch.
+            if (!last && clock.ElapsedMilliseconds >= 12)
+            {
+                await Task.Delay(1, token);
+                clock.Restart();
+            }
+        }
     }
 
     private void ApplyScheme()
@@ -234,11 +306,15 @@ public sealed class InstallForm : Form
         selectionTips.SetToolTip(selectCategory, selected == total && total > 0 ? "取消选择当前范围内的全部软件" : "选中当前范围内的全部软件");
     }
 
-    private static bool IsAdministrator() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    private static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
 
     private async Task BeginInstallAsync(InstallationPlan? preparedPlan = null)
     {
-        if (package == null || running || uncertain) return;
+        if (package == null || running || uncertain || closeAfterRun) return;
         var selected = selectedIds.ToList();
         if (selected.Count == 0) { status.Text = "请至少勾选一款软件。"; return; }
         var plan = preparedPlan ?? package.Plan.Select(selected);
@@ -250,7 +326,7 @@ public sealed class InstallForm : Form
         {
             try
             {
-                Process.Start(new ProcessStartInfo(packagePath, "--install " + string.Join(",", items.Select(s => s.Id))) { UseShellExecute = true, Verb = "runas" });
+                Process.Start(new ProcessStartInfo(packagePath, "--install " + string.Join(",", items.Select(s => s.Id))) { UseShellExecute = true, Verb = "runas" })?.Dispose();
                 Close();
             }
             catch (Exception ex) { status.Text = "未能取得管理员权限：" + ex.Message; }
@@ -264,7 +340,8 @@ public sealed class InstallForm : Form
         logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoftwareInstaller", "Logs", DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
         try
         {
-            Directory.CreateDirectory(logDirectory); logs.Enabled = true;
+            await Task.Run(() => Directory.CreateDirectory(logDirectory), cancellation.Token);
+            logs.Enabled = true;
             foreach (ListViewItem row in rows.Values)
                 if (itemIds.Contains((string)row.Tag!)) { row.Checked = true; row.SubItems[2].Text = "等待执行"; row.SubItems[3].Text = ""; }
             var extraction = new Progress<BundleProgress>(p =>
@@ -313,9 +390,9 @@ public sealed class InstallForm : Form
         {
             progress.Style = ProgressBarStyle.Blocks;
             progress.Value = items.Count == 0 ? 0 : results.Count * 100 / items.Count;
-            if (!retained.Contains(work) && Directory.Exists(work))
+            if (!retained.Contains(work))
             {
-                try { await Task.Run(() => Directory.Delete(work, true)); }
+                try { await Task.Run(() => { if (Directory.Exists(work)) Directory.Delete(work, true); }); }
                 catch (IOException) { retained.Add(work); }
                 catch (UnauthorizedAccessException) { retained.Add(work); }
             }

@@ -42,7 +42,7 @@ internal static partial class Program
         {
             var ledger = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "scenario.txt"));
             File.AppendAllText(ledger, args.Length == 0 ? "interactive\n" : "silent\n");
-            return args.Length == 0 ? 0 : args[0] == "--cancel" ? 1602 : 1639;
+            return args.Length == 0 ? 0 : args[0] switch { "--cancel" => 1602, "--abort" => 1223, _ => 1639 };
         }
         if (args.Length >= 7 && args[0] == "--fake")
         {
@@ -79,6 +79,22 @@ internal static partial class Program
             {
                 TestRunnerPackagingAsync(Path.GetFullPath(args[1])).GetAwaiter().GetResult();
                 Console.WriteLine($"PASS: {passed} runner packaging checks. Artifacts: {root}"); return 0;
+            }
+            if (args.Length == 2 && args[0] == "--runner-safety-only")
+            {
+                runner = Path.GetFullPath(args[1]);
+                RunnerTemplate.Validate(runner);
+                PrepareFixtureAsync().GetAwaiter().GetResult();
+                FailureAndDetectionAsync().GetAwaiter().GetResult();
+                InteractiveFallbackAsync().GetAwaiter().GetResult();
+                CancelAndTimeoutAsync().GetAwaiter().GetResult();
+                MalformedManifestAsync().GetAwaiter().GetResult();
+                Console.WriteLine($"PASS: {passed} runner safety checks. Artifacts: {root}"); return 0;
+            }
+            if (args.Length == 4 && args[0] == "--runner-profile-only")
+            {
+                ProfileRunner(Path.GetFullPath(args[1]), int.Parse(args[2]), int.Parse(args[3]));
+                Console.WriteLine($"PASS: {passed} runner profile checks. Artifacts: {root}"); return 0;
             }
             if (args.Length == 3 && args[0] == "--runner-startup-only")
             {
@@ -300,17 +316,22 @@ internal static partial class Program
         Schemes = new() { ["全部"] = items.Select(s => s.Id).ToList(), ["基础"] = new() { items[0].Id } }
     };
 
-    private static async Task RunAsync()
+    private static async Task PrepareFixtureAsync()
     {
-        await TestBundleReadingAsync();
-        await TestProcessControlAsync();
-        Assert(File.Exists(runner), "published self-contained runner exists");
         fixture = Path.Combine(root, "source files"); Directory.CreateDirectory(fixture);
         foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory).Where(p => !p.EndsWith(".pdb")))
             File.Copy(file, Path.Combine(fixture, Path.GetFileName(file)), true);
         File.Copy(Environment.ProcessPath!, Path.Combine(fixture, "Setup.exe"), true);
         Directory.CreateDirectory(Path.Combine(fixture, "data"));
         await File.WriteAllTextAsync(Path.Combine(fixture, "data", "配置.txt"), "关联资源与中文路径测试");
+    }
+
+    private static async Task RunAsync()
+    {
+        await TestBundleReadingAsync();
+        await TestProcessControlAsync();
+        Assert(File.Exists(runner), "published self-contained runner exists");
+        await PrepareFixtureAsync();
         var first = Item("first", order: 50);
         var second = Item("second", order: 1); second.DependencyIds.Add(first.Id);
         first.Category = "办公"; second.Category = "开发";
@@ -535,6 +556,10 @@ internal static partial class Program
         File.Delete(ledger); var recipe = package.Manifest.Software.Single(); recipe.Arguments = "--cancel";
         var cancelled = await InstallationEngine.RunAsync([recipe], work, Path.Combine(root, "fallback-cancel-logs"));
         Assert(cancelled.Single().State == InstallState.Failed && File.ReadAllLines(ledger).SequenceEqual(["silent"]), "user cancellation does not reopen installer");
+        File.Delete(ledger); recipe.Arguments = "--abort";
+        var aborted = await InstallationEngine.RunAsync([recipe], work, Path.Combine(root, "fallback-abort-logs"));
+        Assert(aborted.Single().State == InstallState.Failed && aborted[0].ExitCode == 1223 &&
+            File.ReadAllLines(ledger).SequenceEqual(["silent"]), "1223 does not reopen the installer");
         File.Delete(ledger); recipe.Arguments = ""; recipe.StartInteractively = true;
         var ordinary = await InstallationEngine.RunAsync([recipe], work, Path.Combine(root, "ordinary-logs"));
         Assert(ordinary.Single().State == InstallState.Succeeded && File.ReadAllLines(ledger).SequenceEqual(["interactive"]), "installer without quiet arguments runs once in ordinary mode");

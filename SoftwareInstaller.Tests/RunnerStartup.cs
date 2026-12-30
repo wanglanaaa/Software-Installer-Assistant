@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using SoftwareInstaller.Packaging;
 
@@ -8,6 +10,113 @@ namespace SoftwareInstaller.Tests;
 
 internal static partial class Program
 {
+    // Observe a trusted synthetic collection from outside. Never click Install or pass --install.
+    // A negative idle time requests a close as soon as the window appears.
+    private static void ProfileRunner(string bundle, int runs, int idleSeconds)
+    {
+        if (runs < 1 || idleSeconds < -1) throw new ArgumentOutOfRangeException();
+        var report = Path.Combine(root, "runner-profile.jsonl");
+        Console.WriteLine(report);
+        var temp = Directory.CreateDirectory(Path.Combine(root, "temp")).FullName;
+        var info = new ProcessStartInfo(bundle) { UseShellExecute = false };
+        info.Environment["TEMP"] = info.Environment["TMP"] = temp;
+        info.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Path.Combine(root, "runtime");
+        for (int run = 1; run <= runs; run++)
+        {
+            int workDirectories = 0, watcherErrors = 0;
+            using var watcher = new FileSystemWatcher(temp, "SIA-install-*") { NotifyFilter = NotifyFilters.DirectoryName };
+            watcher.Created += (_, _) => Interlocked.Increment(ref workDirectories);
+            watcher.Error += (_, _) => Interlocked.Increment(ref watcherErrors);
+            watcher.EnableRaisingEvents = true;
+            var clock = Stopwatch.StartNew();
+            using var process = Process.Start(info)!;
+            Console.WriteLine($"Run {run}, PID {process.Id}");
+            long? visibleMs = null, readyMs = null;
+            long peakPrivate = 0;
+            try
+            {
+                while (clock.Elapsed.TotalSeconds < 75 && !process.HasExited)
+                {
+                    process.Refresh();
+                    peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
+                    if (process.MainWindowHandle != IntPtr.Zero)
+                    {
+                        visibleMs ??= clock.ElapsedMilliseconds;
+                        if (idleSeconds < 0) break;
+                        if (InstallEnabled(process.MainWindowHandle)) { readyMs = clock.ElapsedMilliseconds; break; }
+                    }
+                    Thread.Sleep(15);
+                }
+                Assert(visibleMs.HasValue && (idleSeconds < 0 || readyMs.HasValue), "window reached the requested startup stage");
+                var ready = Sample();
+                var samples = new List<object>();
+                if (idleSeconds > 0) Thread.Sleep(1000); // Exclude initial painting from idle CPU.
+                var start = Sample();
+                for (int second = 0; second < idleSeconds; second++)
+                {
+                    Thread.Sleep(1000);
+                    samples.Add(Sample());
+                }
+                var end = Sample();
+                long closing = clock.ElapsedMilliseconds;
+                bool requested = process.CloseMainWindow();
+                bool exited = process.WaitForExit(10000);
+                long closeMs = clock.ElapsedMilliseconds - closing;
+                double? idleCpuPercent = idleSeconds > 0 ? (end.cpuMs - start.cpuMs) * 100 /
+                    ((end.ms - start.ms) * Environment.ProcessorCount) : null;
+                var record = new { bundle, bytes = new FileInfo(bundle).Length, os = Environment.OSVersion.VersionString,
+                    processors = Environment.ProcessorCount, run, process.Id, visibleMs, readyMs, ready, start, samples, end,
+                    idleCpuPercent, peakPrivate, requested, closeMs, exited, exitCode = exited ? process.ExitCode : (int?)null,
+                    workDirectories, watcherErrors };
+                File.AppendAllText(report, JsonSerializer.Serialize(record) + Environment.NewLine);
+                Assert(requested && exited && process.ExitCode == 0 && workDirectories == 0 && watcherErrors == 0 &&
+                    !Directory.EnumerateDirectories(temp, "SIA-install-*").Any(), "normal exit with no installation workspace or observer errors");
+            }
+            finally
+            {
+                if (!process.HasExited) process.CloseMainWindow();
+            }
+
+            RunnerSample Sample()
+            {
+                process.Refresh();
+                peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
+                var io = new ulong[6];
+                if (!GetProcessIoCounters(process.Handle, io)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                return new(clock.ElapsedMilliseconds, process.TotalProcessorTime.TotalMilliseconds, process.WorkingSet64,
+                    process.PeakWorkingSet64, process.PrivateMemorySize64, process.HandleCount, process.Threads.Count,
+                    io[0], io[1], io[3], io[4]);
+            }
+        }
+    }
+
+    private sealed record RunnerSample(long ms, double cpuMs, long workingSet, long peakWorkingSet, long privateBytes,
+        int handles, int threads, ulong reads, ulong writes, ulong readBytes, ulong writeBytes);
+
+    private static bool InstallEnabled(IntPtr window)
+    {
+        bool ready = false;
+        var text = new StringBuilder(64);
+        EnumChildWindows(window, (child, _) =>
+        {
+            const uint getText = 0x000D, abortIfHung = 2;
+            if (IsWindowEnabled(child) && SendMessageTimeout(child, getText, (IntPtr)text.Capacity, text,
+                abortIfHung, 100, out var length) != IntPtr.Zero && length != IntPtr.Zero && text.ToString() == "一键安装")
+                ready = true;
+            return !ready;
+        }, IntPtr.Zero);
+        return ready;
+    }
+
+    private delegate bool ChildCallback(IntPtr child, IntPtr context);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, ChildCallback callback, IntPtr context);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr size, StringBuilder text,
+        uint flags, uint timeout, out IntPtr result);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] counters);
+
     private static async Task TestRunnerPackagingAsync(string template)
     {
         RunnerTemplate.Validate(template);

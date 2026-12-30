@@ -1,8 +1,8 @@
 # 软件安装助理 (Software Installer Assistant)
 
-当前版本：**v1.2.6**：下载完整的 [Windows x64 便携包](https://github.com/wanglanaaa/Software-Installer-Assistant/releases/tag/v1.2.6)，解压后运行 `软件安装助理.exe`；请保留 `Runner` 子目录及其他文件。
+当前版本 **v1.2.7**。完整解压后运行 `软件安装助理.exe`，并保留 `Runner` 子目录及其他文件。[Windows x64 便携包](https://github.com/wanglanaaa/Software-Installer-Assistant/releases/tag/v1.2.7)
 
-v1.2.6 复用合集列表图标并批量填充列表；打开合集不提取安装包，安装时逐款准备选中软件，可安全释放时先清理当前资源再准备下一款。取消、重启返回码和结果不确定时维持安全边界。制作工具主界面及自包含 .NET 9 运行时选择不变，已有合集须重新生成。**不支持 Windows 7**；本版仅在 Windows 11 x64 实测，真实冷启动及真实 MSI 回滚未验证。详见 [发布说明](docs/releases/v1.2.6.md) 和 [EXE 专项验证报告](docs/runner-v1.2.6-exe-validation.md)。
+v1.2.7 改进合集的分批加载、加载中关闭和安装进程等待。已有合集须用本版制作工具重新生成。自包含模板适用于受该 .NET 运行时支持的 Windows x64 系统，实测环境为 Windows 11。机械硬盘上的大包首次打开仍可能超过 5 秒。[发布说明](docs/releases/v1.2.7.md)
 
 ![v1.2.5 主界面](docs/images/main-window.png)
 
@@ -77,7 +77,7 @@ v1.2.6 复用合集列表图标并批量填充列表；打开合集不提取安�
 ### 方式一：为普通用户 (推荐)
 
 1.  前往本项目的 [**Releases 页面**](https://github.com/wanglanaaa/Software-Installer-Assistant/releases)。
-2.  下载 `SoftwareInstaller-Assistant-v1.2.6-win-x64.zip`。
+2.  下载 `SoftwareInstaller-Assistant-v1.2.7-win-x64.zip`。
 3.  将压缩包解压到你希望的任意位置。
 4.  进入解压后的文件夹，双击运行 `软件安装助理.exe`。
 

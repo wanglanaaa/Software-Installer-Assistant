@@ -23,6 +23,7 @@ public sealed class BundleReader : IDisposable
 
     public static async Task<BundleReader> OpenAsync(string path, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 131072, true);
         SliceStream? slice = null;
         ZipArchive? archive = null;
@@ -42,7 +43,7 @@ public sealed class BundleReader : IDisposable
             var length = BitConverter.ToInt64(footer, 0);
             if (length <= 0 || length > file.Length - FooterSize || file.Length > RunnerRuntime.MaxBundleBytes)
                 throw new InvalidDataException("安装包长度无效。");
-            slice = new SliceStream(file, file.Length - FooterSize - length, length);
+            slice = new SliceStream(file, file.Length - FooterSize - length, length) { Opening = token };
             // Keep the legacy digest field in the footer format, but do not scan the payload.
             archive = new ZipArchive(slice, ZipArchiveMode.Read, true);
             var metadata = archive.GetEntry("manifest.json") ?? throw new InvalidDataException("缺少资源清单。");
@@ -52,13 +53,19 @@ public sealed class BundleReader : IDisposable
             var manifest = RunnerRuntime.ReadJson<BundleManifest>(input)
                 ?? throw new InvalidDataException("资源清单无效。");
             // Startup only needs software/selection metadata. Validate resources when selected for extraction.
-            var plan = ValidateManifest(manifest, validateResources: false);
+            token.ThrowIfCancellationRequested();
+            var plan = ValidateManifest(manifest, false, false, token);
+            token.ThrowIfCancellationRequested();
+            slice.Opening = default; // Extraction has its own cancellation lifetime.
             return new(file, slice, archive, manifest, plan);
         }
         catch { archive?.Dispose(); slice?.Dispose(); file.Dispose(); throw; }
     }
 
     public static InstallationPlan ValidateManifest(BundleManifest manifest, bool requireFiles = false, bool validateResources = true)
+        => ValidateManifest(manifest, requireFiles, validateResources, default);
+
+    private static InstallationPlan ValidateManifest(BundleManifest manifest, bool requireFiles, bool validateResources, CancellationToken token)
     {
         if (manifest.FormatVersion != 1 || string.IsNullOrWhiteSpace(manifest.Name) || manifest.Software.Count == 0)
             throw new InvalidDataException("不支持的安装包格式或空清单。");
@@ -67,26 +74,30 @@ public sealed class BundleReader : IDisposable
             throw new InvalidDataException("软件标识无效或重复。");
         if (!manifest.Schemes.ContainsKey(manifest.DefaultScheme) || manifest.Schemes.Values.Any(s => s.Count == 0 || s.Any(id => !ids.Contains(id))))
             throw new InvalidDataException("方案为空或引用了未打包的软件。");
+        string temp = Path.GetTempPath();
         foreach (var item in manifest.Software)
         {
+            token.ThrowIfCancellationRequested();
             InstallDirectoryOptions.BuildArguments(item.Arguments, item.DefaultInstallDirectory, item.DirectoryMode, item.DirectoryParameter, item.IsMsi);
-            PackagePaths.Resolve(Path.GetTempPath(), item.Installer);
+            PackagePaths.Resolve(temp, item.Installer);
             if (item.TimeoutMinutes is < 1 or > 1440 || item.SuccessCodes.Count == 0 ||
                 (!item.Installer.EndsWith(item.IsMsi ? ".msi" : ".exe", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("安装配置无效。");
-            if (validateResources) ValidateResources(item, requireFiles);
+            if (validateResources) ValidateResources(item, requireFiles, token);
         }
         return InstallationPlan.Create(manifest.Software);
     }
 
-    private static void ValidateResources(BundleSoftware item, bool requireFiles)
+    private static void ValidateResources(BundleSoftware item, bool requireFiles, CancellationToken token)
     {
         if (requireFiles && !item.Files.Any(f => f.Path.Equals(item.Installer, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("安装文件未关联。");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string temp = Path.GetTempPath();
         foreach (var resource in item.Files)
         {
-            PackagePaths.Resolve(Path.GetTempPath(), resource.Path);
+            token.ThrowIfCancellationRequested();
+            PackagePaths.Resolve(temp, resource.Path);
             if (!paths.Add(resource.Path) || resource.Size < 0 || resource.Sha256.Length != 64 || !resource.Sha256.All(Uri.IsHexDigit))
                 throw new InvalidDataException("资源路径重复或校验值无效。");
         }
@@ -99,7 +110,7 @@ public sealed class BundleReader : IDisposable
         foreach (var item in items)
         {
             if (!Manifest.Software.Contains(item)) throw new InvalidDataException("选择了未知的软件资源。");
-            ValidateResources(item, true);
+            ValidateResources(item, true, token);
         }
         long required = items.SelectMany(s => s.Files).Sum(f => f.Size);
         Directory.CreateDirectory(destination);
@@ -115,6 +126,7 @@ public sealed class BundleReader : IDisposable
             nextUpdate = clock.ElapsedMilliseconds + 100;
             progress.Report(new(message, completed, total, copied, required));
         }
+        // One transfer buffer for all files. Full chunks bypass the small per-file output buffer.
         var buffer = new byte[131072];
         foreach (var item in items)
         {
@@ -130,7 +142,7 @@ public sealed class BundleReader : IDisposable
                 // Destination is a newly created, private random directory. Never overwrite existing files.
                 var entry = archive.GetEntry("content/" + resource.Sha256);
                 if (entry == null || entry.Length != resource.Size) throw new InvalidDataException($"{item.Name} 的资源缺失或长度不符。");
-                using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 131072, true);
+                using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true);
                 using var input = entry.Open();
                 using var hash = SHA256.Create();
                 long written = 0;
@@ -160,6 +172,7 @@ public sealed class BundleReader : IDisposable
     private sealed class SliceStream(FileStream source, long offset, long length) : Stream
     {
         private long position;
+        public CancellationToken Opening { get; set; }
         public override bool CanRead => true;
         public override bool CanSeek => true;
         public override bool CanWrite => false;
@@ -167,13 +180,15 @@ public sealed class BundleReader : IDisposable
         public override long Position { get => position; set => Seek(value, SeekOrigin.Begin); }
         public override int Read(byte[] buffer, int offsetInBuffer, int count)
         {
-            source.Position = offset + position;
+            Opening.ThrowIfCancellationRequested();
+            if (source.Position != offset + position) source.Position = offset + position;
             int read = source.Read(buffer, offsetInBuffer, (int)Math.Min(count, length - position));
             position += read; return read;
         }
         public override async Task<int> ReadAsync(byte[] buffer, int offsetInBuffer, int count, CancellationToken cancellationToken)
         {
-            source.Position = offset + position;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (source.Position != offset + position) source.Position = offset + position;
             int read = await source.ReadAsync(buffer, offsetInBuffer, (int)Math.Min(count, length - position), cancellationToken).ConfigureAwait(false);
             position += read; return read;
         }
